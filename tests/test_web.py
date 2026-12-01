@@ -156,3 +156,123 @@ def test_oversized_upload_rejected(client):
 
 def test_healthz(client):
     assert client.get("/healthz").get_json() == {"ok": True}
+
+
+def _plan_session(client, cap=8, piece_size="100", payload=b"p" * 800):
+    res = client.post(
+        "/api/session",
+        data={
+            "file": (io.BytesIO(payload), "plan.txt"),
+            "cache_cap": str(cap),
+            "piece_size": piece_size,
+        },
+        content_type="multipart/form-data",
+    )
+    assert res.status_code == 201
+    return res.get_json()["state"]
+
+
+def test_plan_and_apply_over_api(client):
+    _plan_session(client)
+    # A holds the gap fragment #1; B delivers #0 first then gets ahead.
+    client.post("/api/dispatch", json={"link": "A", "seq": 1})
+    client.post("/api/dispatch", json={"link": "B", "seq": 0})
+    client.post("/api/dispatch", json={"link": "B", "seq": 2})
+
+    res = client.post("/api/plan_inflight_release")
+    assert res.status_code == 200
+    body = res.get_json()
+    plan = body["plan"]
+    assert plan["required_cap"] == plan["peak_cache_count"]
+    assert plan["basis"]["links_up"] == {"A": True, "B": True}
+    assert all(set(step) >= {"link", "seq"} for step in plan["arrival_order"])
+    assert body["state"]["session"]["cache_cap"] == 8  # planning changes nothing
+
+    res = client.post("/api/apply_cache_plan", json={"plan": plan})
+    assert res.status_code == 200
+    assert res.get_json()["state"]["session"]["cache_cap"] == plan["required_cap"]
+
+
+def test_plan_api_requires_up_links_and_inflight(client):
+    _plan_session(client)
+    # Empty queues.
+    assert client.post("/api/plan_inflight_release").status_code == 409
+    client.post("/api/dispatch", json={"link": "A", "seq": 0})
+    client.post("/api/link", json={"link": "B", "up": False})
+    # A down-link pair cannot be planned.
+    assert client.post("/api/plan_inflight_release").status_code == 409
+
+
+def test_apply_plan_rejects_stale_plan_after_queue_change(client):
+    _plan_session(client)
+    client.post("/api/dispatch", json={"link": "A", "seq": 1})
+    client.post("/api/dispatch", json={"link": "B", "seq": 0})
+    plan = client.post("/api/plan_inflight_release").get_json()["plan"]
+
+    # Queue changes after the calculation: application must be refused.
+    client.post("/api/dispatch", json={"link": "B", "seq": 2})
+    res = client.post("/api/apply_cache_plan", json={"plan": plan})
+    assert res.status_code == 409
+    assert "在途队列" in res.get_json()["error"]
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["session"]["cache_cap"] == 8
+
+
+def test_apply_plan_requires_plan_body(client):
+    _plan_session(client)
+    client.post("/api/dispatch", json={"link": "A", "seq": 0})
+    res = client.post("/api/apply_cache_plan", json={})
+    assert res.status_code == 400
+
+
+def test_full_flow_duplicate_gapfill_and_replan_after_change(client):
+    """End-to-end take on the brief's three trial scenarios:
+    duplicate arrival, gap filling, and a queue changing after planning."""
+    state = _plan_session(client, cap=2, payload=b"p" * 600)
+    assert state["session"]["piece_count"] == 6
+
+    # --- duplicate arrival: #1 is in flight on both links and arrives twice
+    client.post("/api/dispatch", json={"link": "A", "seq": 1})
+    client.post("/api/dispatch", json={"link": "B", "seq": 1})
+    client.post("/api/dispatch", json={"link": "B", "seq": 0})
+    client.post("/api/arrive", json={"link": "B", "seq": 0})  # gap filled
+    client.post("/api/arrive", json={"link": "B", "seq": 1})
+    client.post("/api/arrive", json={"link": "A", "seq": 1})  # duplicate copy
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["receiver"]["duplicates_ignored"] == 1
+
+    # Populate both queues again before planning.
+    client.post("/api/dispatch", json={"link": "A", "seq": 3})
+    client.post("/api/dispatch", json={"link": "B", "seq": 2})
+    client.post("/api/dispatch", json={"link": "B", "seq": 4})
+
+    # --- plan while both links carry in-flight fragments
+    plan_res = client.post("/api/plan_inflight_release")
+    assert plan_res.status_code == 200
+    plan = plan_res.get_json()["plan"]
+    required = plan["required_cap"]
+
+    # the queues change before applying -> guarded refusal, old cap kept
+    client.post("/api/dispatch", json={"link": "A", "seq": 5})
+    res = client.post("/api/apply_cache_plan", json={"plan": plan})
+    assert res.status_code == 409
+    assert client.get("/api/state").get_json()["state"]["session"]["cache_cap"] == 2
+
+    # --- replan on the new state and apply
+    plan2 = client.post("/api/plan_inflight_release").get_json()["plan"]
+    applied = client.post("/api/apply_cache_plan", json={"plan": plan2})
+    assert applied.status_code == 200
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["session"]["cache_cap"] == plan2["required_cap"]
+
+    # --- gap filling: replay the worst-case order; nothing is refused
+    before = snap["receiver"]["cache_rejected"]
+    for step in plan2["arrival_order"]:
+        client.post("/api/arrive", json={"link": step["link"], "seq": step["seq"]})
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["receiver"]["cache_rejected"] == before
+    assert snap["ack"]["data_ack_pieces"] == 6
+    assert snap["session"]["complete"] is True
+    assert client.get("/download").data == b"p" * 600
+    assert required >= 0
+

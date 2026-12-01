@@ -217,6 +217,21 @@ def create_app(store: DrillStore | None = None) -> Flask:
             raise DrillError("link 必须是 A 或 B", 400)
         return jsonify({"ok": True, "state": session.release_inflight(link)})
 
+    @bp.post("/api/plan_inflight_release")
+    def plan_inflight_release():
+        session = get_store().require()
+        plan = session.plan_inflight_release()
+        return jsonify({"ok": True, "plan": plan, "state": session.snapshot()})
+
+    @bp.post("/api/apply_cache_plan")
+    def apply_cache_plan():
+        session = get_store().require()
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not isinstance(body.get("plan"), dict):
+            raise DrillError("缺少核算结果 plan 字段", 400)
+        state = session.apply_release_plan(body["plan"])
+        return jsonify({"ok": True, "state": state})
+
     @bp.get("/download")
     def download():
         session = get_store().require()

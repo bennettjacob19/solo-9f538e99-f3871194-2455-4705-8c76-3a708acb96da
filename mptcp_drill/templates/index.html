@@ -107,9 +107,46 @@
     </section>
   </section>
 
+  <section class="card plan-card" id="plan-card" hidden>
+    <div class="card-head">
+      <h2>4. 双路在途放行核算</h2>
+      <span class="hint">假定不再新片入队、各路按入队顺序到达、两路任意交错。</span>
+    </div>
+    <p class="fineprint">
+      按当前数据级确认进度、已缓存片段和 A/B 在途队列，核算保证全程不拒收的
+      <b>最小乱序缓存上限</b>，并给出一条能达到该占用量的到达顺序。核算期间仍可正常收片；
+      套用前会重新核对轮次、双路在线状态、在途队列、数据级确认进度与已缓存片段，
+      任一项变化或结果超出 0–{{ max_cache }} 片都会拒绝并保留原上限。
+    </p>
+    <div class="plan-actions">
+      <button type="button" class="primary" id="plan-btn">核算最小缓存上限</button>
+      <button type="button" class="ghost" id="apply-plan-btn" disabled>套用为本轮缓存上限</button>
+    </div>
+    <p class="notice small" id="plan-notice"></p>
+    <div class="plan-result" id="plan-result" hidden>
+      <div class="plan-metrics">
+        <div class="metric">
+          <span class="label">保证不拒收的最小上限</span>
+          <strong id="plan-required">— 片</strong>
+          <span class="sub" id="plan-required-sub"></span>
+        </div>
+        <div class="metric">
+          <span class="label">核算时缓存起点</span>
+          <strong id="plan-initial">— 片</strong>
+          <span class="sub" id="plan-basis-sub"></span>
+        </div>
+      </div>
+      <h3>达到该占用量的一条到达顺序</h3>
+      <div class="table-scroll"><table id="plan-order-table">
+        <thead><tr><th>#</th><th>链路</th><th>片号</th><th>作用</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </div>
+  </section>
+
   <section class="card pieces-card" id="pieces-card" hidden>
     <div class="card-head">
-      <h2>4. 片段视图</h2>
+      <h2>5. 片段视图</h2>
       <span class="hint">切片方格；下方列出被发送端保留的片段。</span>
     </div>
     <div class="legend">
@@ -141,7 +178,7 @@
 
   <section class="card events-card" id="events-card" hidden>
     <div class="card-head">
-      <h2>5. 事件日志</h2>
+      <h2>6. 事件日志</h2>
       <span class="hint">最新在上，最多保留 300 条。</span>
     </div>
     <ol class="events" id="event-list"></ol>

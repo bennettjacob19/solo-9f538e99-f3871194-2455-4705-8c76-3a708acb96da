@@ -238,6 +238,17 @@ button.warn-ghost { border-color: #6b5525; color: #ffd88a; }
 .quick-buttons { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .quick-buttons button { font-size: 0.78rem; padding: 0.45rem 0.6rem; }
 
+.plan-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.4rem; }
+.plan-result { margin-top: 0.9rem; display: flex; flex-direction: column; gap: 0.6rem; }
+.plan-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+@media (max-width: 640px) { .plan-metrics { grid-template-columns: 1fr; } }
+#plan-order-table { margin-top: 0.2rem; }
+#plan-order-table td:nth-child(4) { color: var(--muted); }
+
 .legend { display: flex; flex-wrap: wrap; gap: 0.9rem; color: var(--muted); font-size: 0.78rem; margin-bottom: 0.7rem; }
 .legend span { display: inline-flex; align-items: center; gap: 0.3rem; }
 .dot { width: 0.62rem; height: 0.62rem; border-radius: 3px; display: inline-block; }

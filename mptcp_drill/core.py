@@ -15,6 +15,7 @@ out-of-order cache is full, so the data-level ACK can advance and drain it.
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading
 import uuid
 from collections import OrderedDict, deque
@@ -90,6 +91,7 @@ class DrillSession:
         data: bytes,
         cache_cap: int = 8,
         piece_size: int = DEFAULT_PIECE_SIZE,
+        round_no: int = 1,
     ):
         if not data:
             raise DrillError("文件为空，无法演练", 400)
@@ -101,6 +103,12 @@ class DrillSession:
             raise DrillError(
                 f"乱序缓存上限需在 {MIN_CACHE_LIMIT}–{MAX_CACHE_LIMIT} 片之间", 400
             )
+        try:
+            round_no = int(round_no)
+        except (TypeError, ValueError):
+            raise DrillError("轮次必须是整数", 400) from None
+        if round_no < 1:
+            raise DrillError("轮次必须是正整数", 400)
         try:
             piece_size = int(piece_size)
         except (TypeError, ValueError):
@@ -131,6 +139,7 @@ class DrillSession:
             )
         self.piece_count = len(self.pieces)
         self.cache_cap = cache_cap
+        self.round_no = round_no
         self.created_at = _utc_now()
         self.completed_at: Optional[str] = None
 
@@ -413,6 +422,247 @@ class DrillSession:
                 self.arrive(link, allow_down=allow_down, log=True)
             return self.snapshot()
 
+    # ------------------------------------------------- in-flight release plan
+    def plan_inflight_release(self) -> dict:
+        """Compute the smallest cache cap guaranteeing no refusal while the
+        current in-flight fragments drain.
+
+        Both links must be online, no new fragment is enqueued during the
+        drain, each link delivers in FIFO order, and the two links may
+        interleave arbitrarily.  Existing receiver rules still apply:
+        duplicates are ignored, the gap-filling fragment is always accepted,
+        and the cache may keep accepting fragments until it is full.
+
+        The worst case is found exactly with memoised search over the FIFO
+        state space: the state is the two queue head positions, the next
+        expected fragment and the set of cached fragments.  A gap fragment
+        may be delivered early on purpose — that moves the next gap further
+        ahead and can create *more* out-of-order cache pressure, so a greedy
+        "delay every gap" rule is not optimal.  The search also reconstructs
+        one concrete interleaving that attains the reported peak.
+        """
+        with self._lock:
+            down = [lid for lid, st in self.links.items() if not st.up]
+            if down:
+                raise DrillError(
+                    f"链路 {'/'.join(down)} 已断开：核算只在双路都在线时有效", 409
+                )
+
+            queues = {
+                lid: list(self._inflight_seqs(lid)) for lid in LINK_IDS
+            }
+            if not queues["A"] and not queues["B"]:
+                raise DrillError("两条链路的在途队列都为空，没有可放行的片段", 409)
+
+            initial_cache = frozenset(self.cache.keys())
+            q_a, q_b = queues["A"], queues["B"]
+            memo: Dict[tuple, tuple] = {}
+            prior_limit = sys.getrecursionlimit()
+            sys.setrecursionlimit(max(prior_limit, len(q_a) + len(q_b) + 200))
+            try:
+                peak, order = self._search_release_plan(
+                    q_a, q_b, memo, self.rcv_next, initial_cache
+                )
+            finally:
+                sys.setrecursionlimit(prior_limit)
+            peak = max(peak, len(initial_cache))
+            steps = self._describe_plan_steps(order)
+
+            basis = {
+                "round_no": self.round_no,
+                "session_id": self.id,
+                "links_up": {lid: self.links[lid].up for lid in LINK_IDS},
+                "inflight_seqs": {
+                    lid: list(self._inflight_seqs(lid)) for lid in LINK_IDS
+                },
+                "data_ack_pieces": self.rcv_next,
+                "data_ack_bytes": self.data_ack,
+                "cache_seqs": list(self.cache.keys()),
+                "initial_cache_count": len(self.cache),
+                "current_cache_cap": self.cache_cap,
+            }
+            return {
+                "required_cap": peak,
+                "initial_cache_count": len(initial_cache),
+                "peak_cache_count": peak,
+                "arrival_order": order,
+                "steps": steps,
+                "basis": basis,
+            }
+
+    def _search_release_plan(self, q_a, q_b, memo, rcv, initial_cache):
+        """Memoised worst-case search over the FIFO state space.
+
+        A state is the two queue head positions, the next expected fragment
+        and the cached set.  A gap fragment may be delivered early on purpose
+        — that moves the next gap further ahead and can create more cache
+        pressure — so every branch must be explored; the result is one
+        interleaving that attains the globally worst cache occupancy.
+        """
+
+        def search(ia: int, ib: int, rcv_next: int, cached: frozenset):
+            key = (ia, ib, rcv_next, cached)
+            if key in memo:
+                return memo[key]
+            if ia == len(q_a) and ib == len(q_b):
+                memo[key] = (len(cached), [])
+                return memo[key]
+
+            best_peak = -1
+            best_steps: List[dict] = []
+            for lid, q, idx in (("A", q_a, ia), ("B", q_b, ib)):
+                if idx == len(q):
+                    continue
+                seq = q[idx]
+                step = {"link": lid, "seq": seq}
+                next_ia = idx + 1 if lid == "A" else ia
+                next_ib = idx + 1 if lid == "B" else ib
+                if seq < rcv_next or seq in cached:
+                    peak, tail = search(next_ia, next_ib, rcv_next, cached)
+                elif seq == rcv_next:
+                    new_cache = set(cached)
+                    cursor = rcv_next + 1
+                    while cursor in new_cache:
+                        new_cache.discard(cursor)
+                        cursor += 1
+                    step["fills_gap"] = True
+                    peak, tail = search(next_ia, next_ib, cursor,
+                                        frozenset(new_cache))
+                else:
+                    new_cache = set(cached)
+                    new_cache.add(seq)
+                    peak, tail = search(next_ia, next_ib, rcv_next,
+                                        frozenset(new_cache))
+                    peak = max(peak, len(new_cache))
+                if peak > best_peak:
+                    best_peak = peak
+                    best_steps = [step] + tail
+            memo[key] = (best_peak, best_steps)
+            return memo[key]
+
+        return search(0, 0, rcv, initial_cache)
+
+    def _describe_plan_steps(self, order: List[dict]) -> List[dict]:
+        """Replay the worst-case order under current receiver rules to label
+        each step (cached / duplicate / gap-filling) for the UI table."""
+        cached = set(self.cache.keys())
+        rcv = self.rcv_next
+        stages: List[dict] = []
+        for step in order:
+            seq = step["seq"]
+            if seq < rcv or seq in cached:
+                effect = "duplicate"
+            elif seq == rcv:
+                effect = "gap"
+                rcv += 1
+                while rcv in cached:
+                    cached.discard(rcv)
+                    rcv += 1
+            else:
+                effect = "cached"
+                cached.add(seq)
+            stages.append({"link": step["link"], "seq": seq, "effect": effect})
+        return stages
+
+    def apply_release_plan(self, plan: dict) -> dict:
+        """Adopt a computed cap after re-checking every planning input.
+
+        The round, both-link online state, the two in-flight queues, the
+        data-level ACK progress and the cached fragment set must all match
+        the moment the plan was computed, and the result must stay inside the
+        allowed cap range.  On any mismatch nothing changes and the original
+        cap is kept.
+        """
+        with self._lock:
+            if not isinstance(plan, dict):
+                raise DrillError("核算结果格式无效，已保留原缓存上限", 400)
+            reasons = []
+
+            raw_basis = plan.get("basis")
+            basis = raw_basis if isinstance(raw_basis, dict) else {}
+            if not isinstance(raw_basis, dict):
+                reasons.append("核算依据 basis 缺失或格式无效")
+            if basis.get("session_id") != self.id:
+                reasons.append("会话已重建（核算属于另一次演练）")
+            if basis.get("round_no") != self.round_no:
+                reasons.append(
+                    f"轮次不一致（核算时第 {basis.get('round_no')} 轮，"
+                    f"当前第 {self.round_no} 轮）"
+                )
+
+            links_up = basis.get("links_up")
+            if not isinstance(links_up, dict) or any(
+                links_up.get(lid) is not True for lid in LINK_IDS
+            ):
+                reasons.append("核算时并非双路在线")
+            for lid in LINK_IDS:
+                if not self.links[lid].up:
+                    reasons.append(f"链路 {lid} 当前已断开")
+
+            basis_queues = basis.get("inflight_seqs")
+            if not isinstance(basis_queues, dict):
+                basis_queues = {}
+            for lid in LINK_IDS:
+                basis_q = basis_queues.get(lid, [])
+                if not isinstance(basis_q, list) or basis_q != list(
+                    self._inflight_seqs(lid)
+                ):
+                    reasons.append(f"链路 {lid} 的在途队列与核算时不同")
+            if basis.get("data_ack_pieces") != self.rcv_next:
+                reasons.append("数据级确认进度与核算时不同")
+            basis_cache = basis.get("cache_seqs", [])
+            if not isinstance(basis_cache, list) or basis_cache != list(
+                self.cache.keys()
+            ):
+                reasons.append("已缓存片段与核算时不同")
+
+            required = plan.get("required_cap")
+            if isinstance(required, bool):
+                reasons.append("核算结果不是有效的非负整数片数")
+                required_int = -1
+            else:
+                try:
+                    required_int = int(required)
+                except (TypeError, ValueError):
+                    required_int = -1
+            if required_int < 0 or required_int != required:
+                reasons.append("核算结果不是有效的非负整数片数")
+            elif not MIN_CACHE_LIMIT <= required_int <= MAX_CACHE_LIMIT:
+                reasons.append(
+                    f"核算结果 {required_int} 片超出允许范围 "
+                    f"{MIN_CACHE_LIMIT}–{MAX_CACHE_LIMIT} 片"
+                )
+
+            # Re-derive the answer from the live state as a final guard.
+            try:
+                live = self.plan_inflight_release()
+            except DrillError as exc:
+                live = None
+                reasons.append(f"当前状态已无法重新核算：{exc.message}")
+            if live is not None and live["required_cap"] != required_int:
+                reasons.append("按当前状态重新核算的结果与提交值不同")
+
+            if reasons:
+                self._log(
+                    "plan",
+                    "拒绝套用缓存核算：" + "；".join(reasons) + "；保留原上限 "
+                    f"{self.cache_cap} 片",
+                    level="warn",
+                )
+                raise DrillError(
+                    "无法套用核算结果，已保留原缓存上限：" + "；".join(reasons), 409
+                )
+
+            old_cap = self.cache_cap
+            self.cache_cap = required_int
+            self._log(
+                "plan",
+                f"套用双路在途核算：缓存上限 {old_cap} → {self.cache_cap} 片"
+                f"（第 {self.round_no} 轮）",
+                level="good",
+            )
+            return self.snapshot()
+
     def download_bytes(self) -> bytes:
         with self._lock:
             if not self.complete:
@@ -477,6 +727,7 @@ class DrillSession:
             return {
                 "session": {
                     "id": self.id,
+                    "round_no": self.round_no,
                     "file_name": self.file_name,
                     "file_size": self.file_size,
                     "sha256": self.sha256,
@@ -527,11 +778,15 @@ class DrillStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._session: Optional[DrillSession] = None
+        self._round = 0
 
     def create(self, file_name: str, data: bytes, cache_cap: int = 8,
                piece_size: int = DEFAULT_PIECE_SIZE) -> DrillSession:
-        session = DrillSession(file_name, data, cache_cap, piece_size)
         with self._lock:
+            self._round += 1
+            session = DrillSession(
+                file_name, data, cache_cap, piece_size, round_no=self._round
+            )
             self._session = session
         return session
 

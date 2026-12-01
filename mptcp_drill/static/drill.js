@@ -19,6 +19,8 @@
 
   let busy = false;
   let toastTimer = null;
+  let lastPlan = null;
+  let lastPlanStateKey = null;
 
   function toast(message, level) {
     const node = el("toast");
@@ -72,6 +74,7 @@
     state = next;
     if (!state || !state.session) {
       el("drill-area").hidden = true;
+      el("plan-card").hidden = true;
       el("pieces-card").hidden = true;
       el("events-card").hidden = true;
       el("session-pill").textContent = "无会话";
@@ -80,6 +83,7 @@
       return;
     }
     el("drill-area").hidden = false;
+    el("plan-card").hidden = false;
     el("pieces-card").hidden = false;
     el("events-card").hidden = false;
 
@@ -89,7 +93,7 @@
     const snd = state.sender;
 
     el("session-pill").textContent =
-      `${s.file_name} · ${s.piece_count} 片 × ${fmtBytes(s.piece_size)} · 缓存 ${s.cache_cap}`;
+      `第 ${s.round_no} 轮 · ${s.file_name} · ${s.piece_count} 片 × ${fmtBytes(s.piece_size)} · 缓存 ${s.cache_cap}`;
     const lost = ["A", "B"].filter((l) => !state.ack.links[l].up);
     const conn = el("conn-pill");
     if (s.complete) {
@@ -149,7 +153,99 @@
     renderRetained(state);
     renderCache(state);
     renderEvents(state);
+    syncPlanWithState(state);
   }
+
+  // ------------------------------------------------- in-flight release plan
+  function stateFingerprint(current) {
+    return JSON.stringify({
+      round_no: current.session.round_no,
+      id: current.session.id,
+      up: ["A", "B"].map((l) => current.ack.links[l].up),
+      inflight: ["A", "B"].map((l) => current.ack.links[l].inflight_seqs),
+      rcv_next: current.receiver.rcv_next,
+      cache: current.receiver.cache_seqs,
+    });
+  }
+
+  function syncPlanWithState(current) {
+    const applyBtn = el("apply-plan-btn");
+    const planBtn = el("plan-btn");
+    const bothUp = ["A", "B"].every((l) => current.ack.links[l].up);
+    const hasInflight = ["A", "B"].some((l) => current.ack.links[l].inflight_count > 0);
+    planBtn.disabled = !bothUp || !hasInflight;
+    if (!lastPlan) {
+      applyBtn.disabled = true;
+      return;
+    }
+    const key = stateFingerprint(current);
+    if (key !== lastPlanStateKey) {
+      applyBtn.disabled = true;
+      el("plan-notice").textContent =
+        "状态已相对核算时发生变化，请重新核算后再套用（原缓存上限保持不变）。";
+      el("plan-notice").className = "notice small";
+    } else {
+      applyBtn.disabled = false;
+    }
+  }
+
+  function renderPlan(plan, current) {
+    lastPlan = plan;
+    lastPlanStateKey = stateFingerprint(current);
+    el("plan-result").hidden = false;
+    el("plan-required").textContent = `${plan.required_cap} 片`;
+    el("plan-required-sub").textContent =
+      `峰值缓存占用 ${plan.peak_cache_count} 片 · 当前上限 ${current.session.cache_cap} 片`;
+    el("plan-initial").textContent = `${plan.initial_cache_count} 片`;
+    const basis = plan.basis;
+    el("plan-basis-sub").textContent =
+      `第 ${basis.round_no} 轮 · 连续 ${basis.data_ack_pieces} 片 · ` +
+      `A 在途 ${basis.inflight_seqs.A.length} · B 在途 ${basis.inflight_seqs.B.length}`;
+
+    const tbody = el("plan-order-table").querySelector("tbody");
+    tbody.innerHTML = "";
+    const roleText = {
+      gap: "补缺口，推进数据级确认",
+      cached: "乱序，先入缓存",
+      duplicate: "重复到达，直接丢弃",
+    };
+    plan.arrival_order.forEach((step, i) => {
+      const tr = document.createElement("tr");
+      const effect = (plan.steps && plan.steps[i] && plan.steps[i].effect) || "";
+      const role = roleText[effect] || (step.fills_gap ? roleText.gap : roleText.cached);
+      tr.innerHTML =
+        `<td>${i + 1}</td><td>${step.link}</td><td>#${step.seq}</td><td>${role}</td>`;
+      tbody.appendChild(tr);
+    });
+    const withinRange = plan.required_cap <= Number(document.getElementById("cache-cap").max);
+    el("plan-notice").textContent = withinRange
+      ? "核算完成：可直接套用，或按这条顺序手动放行验证峰值占用。"
+      : `核算结果超出允许范围，无法套用（原上限 ${current.session.cache_cap} 片保持不变）。`;
+    el("plan-notice").className = "notice small";
+    syncPlanWithState(current);
+  }
+
+  el("plan-btn").addEventListener("click", () => {
+    return action(async () => {
+      const res = await post("/api/plan_inflight_release", {});
+      renderPlan(res.plan, res.state);
+      return null;
+    }, "已完成双路在途放行核算");
+  });
+
+  el("apply-plan-btn").addEventListener("click", () => {
+    if (!lastPlan) return;
+    return action(async () => {
+      const res = await post("/api/apply_cache_plan", { plan: lastPlan });
+      // Only clear the plan after the server actually accepted it.
+      lastPlan = null;
+      lastPlanStateKey = null;
+      el("plan-result").hidden = true;
+      el("apply-plan-btn").disabled = true;
+      if (res.state) render(res.state);
+      return null;
+    }, "已将核算结果设为本轮缓存上限");
+  });
 
   function renderLinks(current) {
     const grid = el("link-grid");

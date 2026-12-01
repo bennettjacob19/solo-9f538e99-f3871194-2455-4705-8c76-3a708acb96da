@@ -110,6 +110,83 @@ async function main() {
   assert(bytes.equals(payload), "downloaded bytes match uploaded file");
 
   dom.window.close();
+
+  // ------------------------------------------------------------- plan card
+  const planPayload = Buffer.from("two-link in-flight release planning\n".repeat(40));
+  const planFd = new FormData();
+  planFd.append("file", new Blob([planPayload]), "plan.txt");
+  planFd.append("cache_cap", "6");
+  planFd.append("piece_size", "128");
+  assert((await fetch(BASE + "/api/session", { method: "POST", body: planFd })).status === 201,
+    "planning session created");
+
+  const planHtml = await (await fetch(BASE + "/")).text();
+  const planDom = new JSDOM(planHtml, {
+    url: BASE + "/",
+    runScripts: "dangerously",
+    resources: "usable",
+    virtualConsole: new VirtualConsole(),
+    beforeParse(window) {
+      window.fetch = (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        return fetch(url.startsWith("http") ? url : BASE + url, init);
+      };
+    },
+  });
+  await new Promise((resolve) => {
+    if (planDom.window.document.readyState === "complete") resolve();
+    else planDom.window.addEventListener("load", resolve);
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  const pdoc = planDom.window.document;
+  const pclick = async (selector) => {
+    const node = pdoc.querySelector(selector);
+    if (!node) throw new Error("missing " + selector);
+    node.dispatchEvent(new planDom.window.MouseEvent("click", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 220));
+  };
+
+  assert(pdoc.querySelector("#plan-btn").disabled,
+    "plan button disabled while both in-flight queues are empty");
+  const pSeqInput = pdoc.querySelector("#dispatch-seq");
+  const dispatchPlan = async (link, seq) => {
+    pSeqInput.value = String(seq);
+    await pclick(`button[data-link="${link}"][data-op="dispatch"]`);
+  };
+  await dispatchPlan("A", 1);
+  await dispatchPlan("A", 4);
+  assert(!pdoc.querySelector("#plan-btn").disabled,
+    "plan button enabled once the queues hold fragments");
+  await dispatchPlan("B", 0);
+  await dispatchPlan("B", 2);
+  await dispatchPlan("B", 3);
+
+  await pclick("#plan-btn");
+  assert(!pdoc.querySelector("#plan-result").hidden, "plan result panel shown");
+  const requiredText = pdoc.querySelector("#plan-required").textContent;
+  assert(/^\d+ 片$/.test(requiredText), "plan reports a numeric minimum cap: " + requiredText);
+  assert(pdoc.querySelectorAll("#plan-order-table tbody tr").length === 5,
+    "worst-case order lists every in-flight fragment");
+  assert(!pdoc.querySelector("#apply-plan-btn").disabled, "apply button enabled right after planning");
+  const pillBefore = pdoc.querySelector("#session-pill").textContent;
+  assert(/第 \d+ 轮/.test(pillBefore), "session pill shows the round number: " + pillBefore);
+
+  // Queue changes after planning: applying must be blocked client-side too.
+  await dispatchPlan("A", 5);
+  assert(pdoc.querySelector("#apply-plan-btn").disabled,
+    "apply button disabled once the queues change");
+  assert(/重新核算/.test(pdoc.querySelector("#plan-notice").textContent),
+    "plan notice asks to recompute: " + pdoc.querySelector("#plan-notice").textContent);
+
+  // Replan and apply; the server is the final guard (already covered in e2e).
+  await pclick("#plan-btn");
+  assert(!pdoc.querySelector("#apply-plan-btn").disabled, "apply re-enabled after replanning");
+  await pclick("#apply-plan-btn");
+  assert(pdoc.querySelector("#plan-result").hidden, "plan panel dismissed after applying");
+  const afterPill = pdoc.querySelector("#session-pill").textContent;
+  assert(/缓存 \d+$/.test(afterPill), "session pill reflects applied cap: " + afterPill);
+  planDom.window.close();
+
   if (failures) {
     console.error(`${failures} UI check(s) failed`);
     process.exit(1);
