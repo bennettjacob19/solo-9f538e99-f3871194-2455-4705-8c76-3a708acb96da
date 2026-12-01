@@ -1,0 +1,25 @@
+services:
+  drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mptcp-drill:local
+    container_name: mptcp-drill
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      GUNICORN_WORKERS: "1"
+      GUNICORN_THREADS: "8"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped

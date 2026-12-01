@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MPTCP 双链路断链补传演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>MPTCP 双链路断链补传演练</h1>
+    <p class="sub">子流确认 ≠ 数据级确认：断链后只补送尚未被连续字节确认覆盖的片段。</p>
+  </div>
+  <div class="global-status" id="global-status">
+    <span class="pill" id="conn-pill">未开始</span>
+    <span class="pill muted" id="session-pill">无会话</span>
+  </div>
+</header>
+
+<main>
+  <section class="card setup-card">
+    <div class="card-head">
+      <h2>1. 建立演练</h2>
+      <span class="hint">文件上限 {{ max_file_bytes }} 字节；每片可留空自动计算。</span>
+    </div>
+    <form id="create-form" class="setup-form" autocomplete="off">
+      <label class="field file-field">
+        <span>小文件</span>
+        <input type="file" name="file" id="file-input" required>
+      </label>
+      <label class="field">
+        <span>每片字节（可空）</span>
+        <input type="number" name="piece_size" id="piece-size" min="64" max="65536" placeholder="自动">
+      </label>
+      <label class="field">
+        <span>乱序缓存上限（片）</span>
+        <input type="number" name="cache_cap" id="cache-cap" min="{{ min_cache }}"
+               max="{{ max_cache }}" value="{{ default_cache }}" required>
+      </label>
+      <button type="submit" class="primary" id="create-btn">上传并开始</button>
+    </form>
+    <p class="notice" id="setup-notice"></p>
+    <p class="fineprint">
+      每片字节留空时按文件大小自动切分，目标不超过
+      <code>128</code> 片；乱序缓存以“片数”计，0 表示不缓存乱序片。
+    </p>
+  </section>
+
+  <section class="grid two-col" id="drill-area" hidden>
+    <section class="card overview-card">
+      <div class="card-head">
+        <h2>2. 两级确认</h2>
+        <span class="hint" id="overview-hint"></span>
+      </div>
+      <div class="metrics">
+        <div class="metric">
+          <span class="label">数据级确认</span>
+          <strong id="metric-data-ack">0 / 0 B</strong>
+          <span class="sub" id="metric-data-ack-sub">0 片连续</span>
+        </div>
+        <div class="metric">
+          <span class="label">子流确认</span>
+          <strong id="metric-subflow">A 0 · B 0</strong>
+          <span class="sub">按链路到达次数</span>
+        </div>
+        <div class="metric">
+          <span class="label">发送端保留</span>
+          <strong id="metric-retained">0 片</strong>
+          <span class="sub" id="metric-retained-sub">其中子流已确认 0 片</span>
+        </div>
+        <div class="metric">
+          <span class="label">乱序缓存</span>
+          <strong id="metric-cache">0 / 0 片</strong>
+          <span class="sub" id="metric-cache-sub">拒绝 0 · 重复丢弃 0</span>
+        </div>
+      </div>
+      <div class="progress" aria-hidden="true">
+        <div class="progress-bar" id="progress-bar"></div>
+      </div>
+      <div class="overview-foot">
+        <span>已下载文件：<b id="metric-complete">未完成</b></span>
+        <a class="primary link-btn disabled" id="download-link" href="#" download>下载接收端文件</a>
+      </div>
+    </section>
+
+    <section class="card links-card">
+      <div class="card-head">
+        <h2>3. 两条模拟链路</h2>
+        <span class="hint">先发送到链路（在途），再逐片到达接收端。</span>
+      </div>
+      <div class="link-grid" id="link-grid"></div>
+      <div class="quick-actions">
+        <label class="field compact">
+          <span>投递片号（空 = 自动选下一片）</span>
+          <input type="number" id="dispatch-seq" min="0" placeholder="自动">
+        </label>
+        <div class="quick-buttons">
+          <button type="button" class="ghost" data-action="arrive-latest">各到 1 片</button>
+          <button type="button" class="ghost" data-action="arrive-all-up">在线链路全到达</button>
+          <button type="button" class="ghost" data-action="retransmit-both">双路补送</button>
+          <button type="button" class="ghost danger-ghost" data-action="cut-a">断开 A</button>
+          <button type="button" class="ghost danger-ghost" data-action="cut-b">断开 B</button>
+        </div>
+      </div>
+      <p class="notice small" id="link-notice"></p>
+    </section>
+  </section>
+
+  <section class="card pieces-card" id="pieces-card" hidden>
+    <div class="card-head">
+      <h2>4. 片段视图</h2>
+      <span class="hint">切片方格；下方列出被发送端保留的片段。</span>
+    </div>
+    <div class="legend">
+      <span><i class="dot state-acked"></i>数据级已确认</span>
+      <span><i class="dot state-cached"></i>乱序缓存</span>
+      <span><i class="dot state-inflight"></i>在途</span>
+      <span><i class="dot state-sent"></i>已发送未确认</span>
+      <span><i class="dot state-rejected"></i>被缓存上限拒绝</span>
+      <span><i class="dot state-unsent"></i>未发送</span>
+    </div>
+    <div class="piece-grid" id="piece-grid"></div>
+    <div class="tables">
+      <div class="table-wrap">
+        <h3>发送端保留的片段 <span class="tag" id="retained-tag">0</span></h3>
+        <div class="table-scroll"><table id="retained-table">
+          <thead><tr><th>片号</th><th>字节</th><th>发送次数</th><th>子流确认</th><th>状态</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+      <div class="table-wrap">
+        <h3>乱序缓存占用 <span class="tag" id="cache-tag">0</span></h3>
+        <div class="table-scroll"><table id="cache-table">
+          <thead><tr><th>片号</th><th>字节</th><th>等待缺口</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card events-card" id="events-card" hidden>
+    <div class="card-head">
+      <h2>5. 事件日志</h2>
+      <span class="hint">最新在上，最多保留 300 条。</span>
+    </div>
+    <ol class="events" id="event-list"></ol>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script id="initial-state" type="application/json">{{ initial_state | tojson if initial_state is not none else 'null' }}</script>
+<script src="{{ url_for('static', filename='drill.js') }}"></script>
+</body>
+</html>
